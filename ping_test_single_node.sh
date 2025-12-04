@@ -1,6 +1,6 @@
 #!/bin/bash
 
-NODES=($(scontrol show hostname $SLURM_JOB_NODELIST))
+NODES=$(hostname)
 GPUS_PER_NODE=8
 declare -A hip_id_to_nic=(
     [0]="benic7p1"

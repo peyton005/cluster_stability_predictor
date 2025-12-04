@@ -1,78 +1,56 @@
 #!/bin/bash
 
-#THIS FILE WILL RETURN THE FOLLOWING DECLARATIVE ARRAY: {"hip_id": "oam_id"_"bdf"}
+declare -A hip_oam_bdf
+#Load the stored {"OAM#": "HIP_BDF"}
+oam_mapping="/$HOME/cluster_health_check/$(hostname)/gpu_to_nic_mapping.txt"
+
+json_file="/$HOME/cluster_health_check/$(hostname)/gpu_to_nic_mapping.json"
+
+# Read and parse JSON using jq
+if ! command -v jq &> /dev/null; then
+    echo "jq is required but not installed. Please install jq."
+    exit 1
+fi
+
+# Populate the associative array
+while IFS= read -r hip; do
+    oam=$(jq -r ".[] | select(.hip_id == \"$hip\") | .oam_id" "$json_file")
+    bdf=$(jq -r ".[] | select(.hip_id == \"$hip\") | .bdf" "$json_file")
+    hip_oam_bdf["$hip"]="${oam}_${bdf}"
+done < <(jq -r '.[].hip_id' "$json_file")
+
+# Print the array contents
+for hip in "${!hip_oam_bdf[@]}"; do
+    echo "HIP-ID: $hip -> ${hip_oam_bdf[$hip]}"
+done
+
+
+
+while IFS= read -r line; do
+    hip=$(echo "$line" | awk -F'_' '{print $1}')
+    oam=$(echo "$line" | awk -F'_' '{print $2}')
+    bdf=$(echo "$line" | awk -F'_' '{print $3}' | awk -F':' '{print $1":"$2":"$3}')
+    hip_oam_bdf["$hip"]="${oam}_${bdf}"
+done < "$oam_mapping"
 
 #this part will use amd-smi metric to get the number of uncorrectable errors for each gpu
 total_uncorrectable=0
 
-#$NODE_NAME = $(hostname | cut . -f1)
 
-AMD_SMI_OUTPUT=$(sudo -n amd-smi)
-declare -A oam_map
-
-while IFS= read -r line; do
-    lines+=("$line")
-done <<< "$AMD_SMI_OUTPUT"
-
-# parse amd-smi to extract BDF and HIP ID and OAM id
-for ((i=0; i<${#lines[@]}; i++)); do
-    line="${lines[$i]}"
-    if [[ "$line" =~ ^\|[[:space:]]+([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9]) ]]; then
-        bdf="${BASH_REMATCH[1]}"
-        next_line="${lines[$((i+1))]}"
-        if [[ "$next_line" =~ ^\|[[:space:]]+([0-7])[[:space:]]+([0-7])[[:space:]]+([0-7])[[:space:]] ]]; then
-            hip_id="${BASH_REMATCH[1]}"
-            oam_id="${BASH_REMATCH[3]}"
-            oam_map["${hip_id}"]="${oam_id}_${bdf}"
-        fi
-    fi
-done
-
-oam_mapping_file="$HOME/cluster_health_check/$(hostname)/oam_mapping.txt"
-
-mkdir -p "$HOME/cluster_health_check/$(hostname)"
-# Create the file if it doesn't exist
-if [ ! -f "$oam_mapping_file" ]; then
-    touch "$oam_mapping_file"
-    echo "HIP_ID: OAM_ID, BDF" >> "$oam_mapping_file"
-    for hip_id in "${!oam_map[@]}"; do
-        value="${oam_map[$hip_id]}"
-        oam="${value%%_*}"
-        bdf="${value#*_}"
-        echo "$hip_id: $oam, $bdf" >> "$oam_mapping_file"
-    done
-fi
-
-# oam map save to file
-for hip_id in "${!oam_map[@]}"; do
-    value="${oam_map[$hip_id]}"
-    oam="${value%%_*}"
-    bdf="${value#*_}"
-    echo "$hip_id: $oam, $bdf" >> "$oam_mapping_file"
-done
-
-
-# Print the associative array
-
-# for key in "${!oam_map[@]}"; do
-#     value="${oam_map[$key]}"
-#     oam="${value%%_*}"
-#     bdf="${value#*_}"
-#     echo "HIP $key -> OAM $oam, BDF $bdf"
-# done
-
-
-for i in {0..7}; do
+for i in "${!hip_oam_bdf[@]}"; do
     UCE_COUNT=$(sudo -n amd-smi metric -g $i | grep "TOTAL_UNCORRECTABLE_COUNT" | awk '{print $2}')
     if [[ "$UCE_COUNT" =~ ^[0-9]+$ ]] && [ "$UCE_COUNT" -ne 0 ]; then
         total_uncorrectable=$((total_uncorrectable + UCE_COUNT))
-        value="${oam_map[$i]}"
-        oam="${value%%_*}"
-        echo "There were $UCE_COUNT uncorrectable errors found on OAM $i(BDF "${value#*_}") on node $NODE_NAME" >&2
+        value="${oam_bdf[$i]}"
+        oam="${hip_oam_bdf[$i]%%_*}"
+        bdf=$(echo "${hip_oam_bdf[$i]}" | awk -F'_' '{print $NF}')
+        echo "There were $UCE_COUNT uncorrectable errors found on OAM $i(BDF $bdf) on node $(hostname)" >&2
     fi
 done
 if [ "$total_uncorrectable" -gt 0 ]; then
-    echo "A total of $total_uncorrectable uncorrectable errors were found on the node $NODE_NAME" >&2
+    echo "A total of $total_uncorrectable uncorrectable errors were found on the node $(hostname)" >&2
     #echo "Please check stderr file, there were uncorrectable errors found on one or more of the nodes" >&1
     exit 1
+else 
+    echo "no UCEs found on the node $(hostname)" >&1
 fi

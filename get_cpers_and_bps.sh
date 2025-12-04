@@ -1,5 +1,7 @@
 #!/bin/bash
 
+#NOT USING THIS
+
 
 
 sudo amd-smi ras --cper --severity nonfatal-uncorrected fatal --folder $HOME/cluster_health_check/$(hostname)/cpers_and_bad_pages/cpers/uncorrectable.json --json

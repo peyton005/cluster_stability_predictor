@@ -1,36 +1,69 @@
+#!/bin/bash
 
-NODES=($(scontrol show hostname $SLURM_JOB_NODELIST))
-GPUS_PER_NODE=8
-NICS=("mlx5_0" "mlx5_1")
-MESSAGE_SIZE=1048576
-UCX_TEST="ucx_perftest"
-LOGFILE="$HOME/training_stability_predictor/ucx_cluster_gpu_ping.log"
+#This part runs the gpu-gpu ping test (using ib_write_bw) to send data from each gpu to each other gpu
+node=$(hostname)
+server=$node
+client=$node
 
-echo "UCX GPU-to-GPU Ping Test Log" > $LOGFILE
-echo "=============================" >> $LOGFILE
 
-for SRC_NODE in "${NODES[@]}"; do
-  for SRC_GPU in $(seq 0 $((GPUS_PER_NODE - 1))); do
-    for DST_NODE in "${NODES[@]}"; do
-      for DST_GPU in $(seq 0 $((GPUS_PER_NODE - 1))); do
-        if [[ "$SRC_NODE" == "$DST_NODE" && "$SRC_GPU" == "$DST_GPU" ]]; then
-          continue
+#load gpu-nic pairing for the host device
+declare -A server_gpu_to_nic_map
+while IFS=' ' read -r key value; do
+  key=$(echo "$key" | xargs)
+  gpu="${key%%_*}"
+  value=$(echo "$value" | xargs)
+  nic="${value%%_*}"
+  server_ip="${value##*_}"
+  server_gpu_to_nic_map["$gpu"]="${nic}_${server_ip}"
+done < $HOME/cluster_health_check/$node/gpu_to_nic_mapping.txt
+
+#load ordered gpu list -> server_gpus
+
+  #load ordered nic list -> server_nics
+  #load ordered NUMA list -> server_numa
+  #load ordered nic ips -> server_ips
+    for server_gpu in "${!server_gpu_to_nic_map[@]}"; do
+      server_nic_ip="${server_gpu_to_nic_map["$server_gpu"]}"
+      server_nic="${server_nic_ip%%_*}"
+      server_ip="${server_nic_ip##*_}"
+      for client in $node; do
+
+        if [[ "$server" -ne  "$client" ]]; then
+          #load gpu-nic pairing for the client device
+
+          declare -A client_gpu_to_nic_map
+          while IFS=' ' read -r new_key new_value; do
+            new_key=$(echo "$new_key" | xargs)
+            client_gpu="${new_key%%_*}"
+            new_value=$(echo "$new_value" | xargs)
+            client_nic="${new_value%%_*}"
+            client_gpu_to_nic_map["$client_gpu"]="${client_nic}"
+          done < $HOME/cluster_health_check/$node/gpu_to_nic_mapping.txt
+
+          #load ordered gpu list
+          #load ordered nic list
+          #load ordered NUMA list
+          for client_gpu in "${!client_gpu_to_nic_map[@]}"; do
+            client_nic="${client_gpu_to_nic_map[$client_gpu]}"
+            server_numa=0
+            client_numa=0
+            if (( server_gpu >= 4 )); then
+              server_numa=1
+            fi
+            if (( client_gpu >= 4 )); then
+              client_numa=1
+            fi
+
+
+            srun --nodes=1 --nodelist=$server bash -c "
+              numactl -m \${server_numa} -N \${server_numa} ib_write_bw -d \${server_nic} -x 1 -b -q 4 --report_gbits --use_rocm=\${server_gpu} -F -a 1 --tclass 96 &
+            " &
+            sleep 0.2
+            srun --nodes=1 --nodelist=$client bash -c "
+              numactl -m \${client_numa} -N \${client_numa} ib_write_bw -d \${client_nic} -x 1 -q 4 --report_gbits --use_rocm=\${client_gpu} -F -a 1 --tclass 96 \${server_ip} 2>&1 | tee  -a /$HOME/cluster_health_check/server_${server}_gpu_${server_gpu}_pings.log &
+            " &   
+          done
         fi
-
-        for NIC in "${NICS[@]}"; do
-          echo "Testing GPU $SRC_GPU@$SRC_NODE -> GPU $DST_GPU@$DST_NODE via NIC $NIC" | tee -a $LOGFILE
-
-          # Launch receiver on destination node
-          srun --nodes=1 --nodelist=$DST_NODE --gres=gpu:1 --cpus-per-task=2 \
-            bash -c "HIP_VISIBLE_DEVICES=$DST_GPU $UCX_TEST -t recv -m gpu -s $MESSAGE_SIZE -d $NIC" &
-
-          sleep 2  # Give receiver time to start
-
-          # Launch sender on source node
-          srun --nodes=1 --nodelist=$SRC_NODE --gres=gpu:1 --cpus-per-task=2 \
-            bash -c "HIP_VISIBLE_DEVICES=$SRC_GPU $UCX_TEST -t send -m gpu -s $MESSAGE_SIZE -d $NIC $DST_NODE" | tee -a $LOGFILE
-          wait
-          echo "----------------------------------------" >> $LOGFILE
-        done
       done
     done
+  done
